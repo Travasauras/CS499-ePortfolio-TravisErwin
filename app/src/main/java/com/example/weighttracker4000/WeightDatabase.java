@@ -7,19 +7,29 @@ import android.database.sqlite.SQLiteDatabase;
 import android.database.sqlite.SQLiteOpenHelper;
 import android.database.sqlite.SQLiteStatement;
 
+import java.time.LocalDate;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.function.Consumer;
 
 public class WeightDatabase extends SQLiteOpenHelper {
 
     private static final String DATABASE_NAME = "weight_tracker.db";
-    // Version 3 adds the calories table
-    private static final int DATABASE_VERSION = 3;
+    // Version 3 adds the calories table.
+    // Version 4 adds foreign keys, CHECK constraints, unique goal/notification rows and composite indexes.
+    private static final int DATABASE_VERSION = 4;
 
 
 // set up the database and create the tables
     public WeightDatabase(Context context) {
         super(context, DATABASE_NAME, null, DATABASE_VERSION);
+    }
+
+    // SQLite leaves foreign keys off unless they are turned on each time the database is opened
+    @Override
+    public void onConfigure(SQLiteDatabase db) {
+        super.onConfigure(db);
+        db.setForeignKeyConstraintsEnabled(true);
     }
 
     private static final class UserTable {
@@ -59,6 +69,10 @@ public class WeightDatabase extends SQLiteOpenHelper {
         private static final String COLUMN_CALORIES = "calories";
     }
 
+    // Foreign key to users: rows for missing users are rejected, and deleting a user deletes their rows
+    private static final String REFERENCES_USER = " references " + UserTable.TABLE_NAME +
+            "(" + UserTable.COLUMN_ID + ") on delete cascade";
+
 
     @Override
     public void onCreate(SQLiteDatabase db) {
@@ -69,44 +83,99 @@ public class WeightDatabase extends SQLiteOpenHelper {
                 UserTable.COLUMN_USERNAME + " text not null unique, " +
                 UserTable.COLUMN_PASSWORD + " text not null);");
 
-        // Create table for daily weight entries
-        db.execSQL("create table " + WeightTable.TABLE_NAME + " (" +
+        createWeightTable(db, WeightTable.TABLE_NAME);
+        createGoalTable(db, GoalTable.TABLE_NAME);
+        createNotificationTable(db, NotificationTable.TABLE_NAME);
+        createCalorieTable(db, CalorieTable.TABLE_NAME);
+        createIndexes(db);
+    }
+
+    // Each create method takes the table name so onUpgrade can build a new copy beside the old table.
+    // CHECK constraints block impossible values; InputValidator enforces the stricter limits users see.
+
+    private void createWeightTable(SQLiteDatabase db, String tableName) {
+        db.execSQL("create table " + tableName + " (" +
                 WeightTable.COLUMN_ID + " integer primary key autoincrement, " +
-                WeightTable.COLUMN_USER_ID + " integer not null, " +
+                WeightTable.COLUMN_USER_ID + " integer not null" + REFERENCES_USER + ", " +
                 WeightTable.COLUMN_DATE + " text not null, " +
-                WeightTable.COLUMN_WEIGHT + " real not null);");
+                WeightTable.COLUMN_WEIGHT + " real not null check (" + WeightTable.COLUMN_WEIGHT + " > 0));");
+    }
 
-        // Create table for each user's goal weight
-        db.execSQL("create table " + GoalTable.TABLE_NAME + " (" +
+    // UNIQUE user_id: one goal per user
+    private void createGoalTable(SQLiteDatabase db, String tableName) {
+        db.execSQL("create table " + tableName + " (" +
                 GoalTable.COLUMN_ID + " integer primary key autoincrement, " +
-                GoalTable.COLUMN_USER_ID + " integer not null, " +
-                GoalTable.COLUMN_TARGET_WEIGHT + " real not null);");
+                GoalTable.COLUMN_USER_ID + " integer not null unique" + REFERENCES_USER + ", " +
+                GoalTable.COLUMN_TARGET_WEIGHT + " real not null check (" + GoalTable.COLUMN_TARGET_WEIGHT + " > 0));");
+    }
 
-        // Create table for SMS notification settings
-        db.execSQL("create table " + NotificationTable.TABLE_NAME + " (" +
+    // UNIQUE user_id: one setting per user
+    private void createNotificationTable(SQLiteDatabase db, String tableName) {
+        db.execSQL("create table " + tableName + " (" +
                 NotificationTable.COLUMN_ID + " integer primary key autoincrement, " +
-                NotificationTable.COLUMN_USER_ID + " integer not null, " +
-                NotificationTable.COLUMN_ENABLED + " integer not null);");
-
-        createCalorieTable(db);
+                NotificationTable.COLUMN_USER_ID + " integer not null unique" + REFERENCES_USER + ", " +
+                NotificationTable.COLUMN_ENABLED + " integer not null check (" + NotificationTable.COLUMN_ENABLED + " in (0, 1)));");
     }
 
-    // Create table for calorie entries
-    private void createCalorieTable(SQLiteDatabase db) {
-        db.execSQL("create table " + CalorieTable.TABLE_NAME + " (" +
+    private void createCalorieTable(SQLiteDatabase db, String tableName) {
+        db.execSQL("create table " + tableName + " (" +
                 CalorieTable.COLUMN_ID + " integer primary key autoincrement, " +
-                CalorieTable.COLUMN_USER_ID + " integer not null, " +
+                CalorieTable.COLUMN_USER_ID + " integer not null" + REFERENCES_USER + ", " +
                 CalorieTable.COLUMN_DATE + " text not null, " +
-                CalorieTable.COLUMN_CALORIES + " integer not null);");
+                CalorieTable.COLUMN_CALORIES + " integer not null check (" + CalorieTable.COLUMN_CALORIES + " >= 0));");
     }
 
+    // Composite indexes: queries filter by user and then match or group by date,
+    // so SQLite can go straight to that user's rows instead of scanning the whole table
+    private void createIndexes(SQLiteDatabase db) {
+        db.execSQL("create index idx_weights_user_date on " + WeightTable.TABLE_NAME +
+                " (" + WeightTable.COLUMN_USER_ID + ", " + WeightTable.COLUMN_DATE + ");");
+        db.execSQL("create index idx_calories_user_date on " + CalorieTable.TABLE_NAME +
+                " (" + CalorieTable.COLUMN_USER_ID + ", " + CalorieTable.COLUMN_DATE + ");");
+    }
+
+    // Only add what is new, so existing data is kept. Android runs this in a transaction,
+    // so if any step fails the whole upgrade is undone.
     @Override
     public void onUpgrade(SQLiteDatabase db, int oldVersion, int newVersion) {
-
-        // Only add what is new, so existing users, weights and goals are kept
         if (oldVersion < 3) {
-            createCalorieTable(db);
+            createCalorieTable(db, CalorieTable.TABLE_NAME);
         }
+        if (oldVersion < 4) {
+            addConstraintsAndIndexes(db);
+        }
+    }
+
+    // SQLite can't add constraints to an existing table, so each table is rebuilt with them.
+    // Rows the constraints would reject are left out: rows for deleted users, weights or goals
+    // of 0 or less, and negative calories. Only the newest goal and notification row per user is kept.
+    // The SQL uses the version 3 column names directly, since this upgrade is for that exact schema.
+    private void addConstraintsAndIndexes(SQLiteDatabase db) {
+        String userExists = "user_id in (select _id from users)";
+
+        rebuildTable(db, "weights", name -> createWeightTable(db, name),
+                "_id, user_id, date, weight", userExists + " and weight > 0");
+        rebuildTable(db, "calories", name -> createCalorieTable(db, name),
+                "_id, user_id, date, calories", userExists + " and calories >= 0");
+        rebuildTable(db, "goals", name -> createGoalTable(db, name),
+                "_id, user_id, target_weight", userExists +
+                " and _id in (select max(_id) from goals where target_weight > 0 group by user_id)");
+        // Any non-zero value meant "on", so it is saved as 1 to fit the new CHECK
+        rebuildTable(db, "notifications", name -> createNotificationTable(db, name),
+                "_id, user_id, enabled != 0", userExists +
+                " and _id in (select max(_id) from notifications group by user_id)");
+
+        createIndexes(db);
+    }
+
+    // Create the new table, copy the matching rows (keeping their IDs), then swap it in for the old one
+    private void rebuildTable(SQLiteDatabase db, String table, Consumer<String> createTable,
+                              String columns, String where) {
+        String newTable = table + "_new";
+        createTable.accept(newTable);
+        db.execSQL("insert into " + newTable + " select " + columns + " from " + table + " where " + where);
+        db.execSQL("drop table " + table);
+        db.execSQL("alter table " + newTable + " rename to " + table);
     }
 
     // Add a new user account
@@ -179,8 +248,7 @@ public class WeightDatabase extends SQLiteOpenHelper {
     }
 
     // Get the user's most recent weight by date, or 0 if there are no entries.
-    // Dates are stored as MM/dd/yyyy text, which doesn't sort correctly as text,
-    // so each date is rearranged into yyyyMMdd before sorting.
+    // MM/dd/yyyy text doesn't sort by date, so each date is rearranged into yyyyMMdd first.
     public double getCurrentWeight(int userId) {
         SQLiteDatabase db = getReadableDatabase();
 
@@ -291,6 +359,60 @@ public class WeightDatabase extends SQLiteOpenHelper {
         return total;
     }
 
+    // SQLite's date functions need yyyy-MM-dd, so MM/dd/yyyy dates are rearranged with substr
+    private static final String CALORIE_ISO_DATE =
+            "(substr(" + CalorieTable.COLUMN_DATE + ", 7, 4) || '-' || " +
+            "substr(" + CalorieTable.COLUMN_DATE + ", 1, 2) || '-' || " +
+            "substr(" + CalorieTable.COLUMN_DATE + ", 4, 2))";
+
+    // The Sunday starting the date's week (matches WeekGrouper): back 6 days, then forward to Sunday
+    private static final String CALORIE_WEEK_START = "date(" + CALORIE_ISO_DATE + ", '-6 days', 'weekday 0')";
+
+    // Get the user's calorie totals for each day, newest day first
+    public List<CalorieTotal> getDailyCalorieTotals(int userId) {
+        return getCalorieTotals(userId, CALORIE_ISO_DATE);
+    }
+
+    // Get the user's calorie totals for each Sunday-Saturday week, newest week first
+    public List<CalorieTotal> getWeeklyCalorieTotals(int userId) {
+        return getCalorieTotals(userId, CALORIE_WEEK_START);
+    }
+
+    // Totals the user's calories with SUM and GROUP BY, one row per day or week (periodStart).
+    // Only real dates are counted: date() must give back the same date, which rules out
+    // unreadable ones like 1/5/2026 and impossible ones like 02/30/2026.
+    private List<CalorieTotal> getCalorieTotals(int userId, String periodStart) {
+        SQLiteDatabase db = getReadableDatabase();
+
+        Cursor cursor = db.rawQuery(
+                "SELECT " + periodStart + " AS period_start, " +
+                        "SUM(" + CalorieTable.COLUMN_CALORIES + "), " +
+                        "COUNT(*), " +
+                        "COUNT(DISTINCT " + CalorieTable.COLUMN_DATE + ")" +
+                        " FROM " + CalorieTable.TABLE_NAME +
+                        " WHERE " + CalorieTable.COLUMN_USER_ID + " = ?" +
+                        " AND length(" + CalorieTable.COLUMN_DATE + ") = 10" +
+                        " AND date(" + CALORIE_ISO_DATE + ") = " + CALORIE_ISO_DATE +
+                        " GROUP BY period_start" +
+                        " ORDER BY period_start DESC",
+                new String[]{String.valueOf(userId)}
+        );
+
+        List<CalorieTotal> totals = new ArrayList<>();
+
+        while (cursor.moveToNext()) {
+            totals.add(new CalorieTotal(
+                    LocalDate.parse(cursor.getString(0)),
+                    cursor.getInt(1),
+                    cursor.getInt(2),
+                    cursor.getInt(3)
+            ));
+        }
+
+        cursor.close();
+        return totals;
+    }
+
     // Update an existing calorie entry
     public int updateCalories(int calorieId, String date, int calories) {
         SQLiteDatabase db = getWritableDatabase();
@@ -318,40 +440,16 @@ public class WeightDatabase extends SQLiteOpenHelper {
         );
     }
 
-    // Save or update the user's goal weight
-    public long setGoalWeight(int userId, double goalWeight) {
-        SQLiteDatabase db = getWritableDatabase();
-
-        Cursor cursor = db.rawQuery(
-                "select * from " + GoalTable.TABLE_NAME +
-                        " where " + GoalTable.COLUMN_USER_ID + " = ?",
-                new String[]{String.valueOf(userId)}
+    // Save the user's goal weight with an upsert: insert it, or if the user already has a goal
+    // (UNIQUE user_id), update that row instead
+    public void setGoalWeight(int userId, double goalWeight) {
+        getWritableDatabase().execSQL(
+                "insert into " + GoalTable.TABLE_NAME +
+                        " (" + GoalTable.COLUMN_USER_ID + ", " + GoalTable.COLUMN_TARGET_WEIGHT + ") values (?, ?)" +
+                        " on conflict(" + GoalTable.COLUMN_USER_ID + ") do update set " +
+                        GoalTable.COLUMN_TARGET_WEIGHT + " = excluded." + GoalTable.COLUMN_TARGET_WEIGHT,
+                new Object[]{userId, goalWeight}
         );
-
-        ContentValues values = new ContentValues();
-        values.put(GoalTable.COLUMN_USER_ID, userId);
-        values.put(GoalTable.COLUMN_TARGET_WEIGHT, goalWeight);
-
-        long result;
-
-        // Update the goal if it already exists, otherwise insert a new goal
-        if (cursor.moveToFirst()) {
-            result = db.update(
-                    GoalTable.TABLE_NAME,
-                    values,
-                    GoalTable.COLUMN_USER_ID + " = ?",
-                    new String[]{String.valueOf(userId)}
-            );
-        } else {
-            result = db.insert(
-                    GoalTable.TABLE_NAME,
-                    null,
-                    values
-            );
-        }
-
-        cursor.close();
-        return result;
     }
 
     // Get the saved goal weight for the current user
@@ -391,33 +489,15 @@ public class WeightDatabase extends SQLiteOpenHelper {
         return exists;
     }
 
-    // Save the user's SMS notification settings
+    // Save the user's SMS notification setting with an upsert (insert, or update the existing row)
     public void saveNotificationSettings(int userId, boolean enabled) {
-        SQLiteDatabase db = getWritableDatabase();
-
-        ContentValues values = new ContentValues();
-        values.put(NotificationTable.COLUMN_USER_ID, userId);
-        values.put(NotificationTable.COLUMN_ENABLED, enabled ? 1 : 0);
-
-        Cursor cursor = db.rawQuery(
-                "select * from " + NotificationTable.TABLE_NAME +
-                        " where " + NotificationTable.COLUMN_USER_ID + " = ?",
-                new String[]{String.valueOf(userId)}
+        getWritableDatabase().execSQL(
+                "insert into " + NotificationTable.TABLE_NAME +
+                        " (" + NotificationTable.COLUMN_USER_ID + ", " + NotificationTable.COLUMN_ENABLED + ") values (?, ?)" +
+                        " on conflict(" + NotificationTable.COLUMN_USER_ID + ") do update set " +
+                        NotificationTable.COLUMN_ENABLED + " = excluded." + NotificationTable.COLUMN_ENABLED,
+                new Object[]{userId, enabled ? 1 : 0}
         );
-
-        // Update existing notification settings instead of creating duplicates
-        if (cursor.moveToFirst()) {
-            db.update(
-                    NotificationTable.TABLE_NAME,
-                    values,
-                    NotificationTable.COLUMN_USER_ID + " = ?",
-                    new String[]{String.valueOf(userId)}
-            );
-        } else {
-            db.insert(NotificationTable.TABLE_NAME, null, values);
-        }
-
-        cursor.close();
     }
 
     // Check whether SMS notifications are enabled for the current user
@@ -441,50 +521,24 @@ public class WeightDatabase extends SQLiteOpenHelper {
         return enabled;
     }
 
-    // Creates the demo account, or reuses it if it already exists, and replaces all of its data:
-    // weights, calories, goal weight and notification setting. Used by DemoDataSeeder. Returns the user ID.
-    //
-    // Everything runs in one transaction. Without it, each of the ~3,200 inserts would be its own
-    // transaction and its own write to storage, taking several seconds. With it, SQLite writes once at
-    // the end, so it finishes almost instantly, and if anything fails nothing is left half-saved.
+    // Replaces the demo account with fresh data and returns its user ID. Used by DemoDataSeeder.
+    // Deleting the old demo user also deletes all of its data through the ON DELETE CASCADE foreign keys.
+    // One transaction makes the ~3,600 inserts a single write to storage (almost instant instead of
+    // several seconds), and if anything fails, nothing is saved.
     public int replaceDemoAccount(String username, String password, List<WeightEntry> weights,
                                   List<CalorieEntry> calories, double goalWeight) {
         SQLiteDatabase db = getWritableDatabase();
         db.beginTransaction();
 
         try {
-            // Find the demo user, or create it
-            int userId = -1;
-            Cursor cursor = db.rawQuery(
-                    "select " + UserTable.COLUMN_ID + " from " + UserTable.TABLE_NAME +
-                            " where " + UserTable.COLUMN_USERNAME + " = ?",
-                    new String[]{username}
-            );
-            if (cursor.moveToFirst()) {
-                userId = cursor.getInt(0);
-            }
-            cursor.close();
+            db.delete(UserTable.TABLE_NAME, UserTable.COLUMN_USERNAME + " = ?", new String[]{username});
 
             ContentValues userValues = new ContentValues();
             userValues.put(UserTable.COLUMN_USERNAME, username);
             userValues.put(UserTable.COLUMN_PASSWORD, password);
-            if (userId == -1) {
-                userId = (int) db.insertOrThrow(UserTable.TABLE_NAME, null, userValues);
-            } else {
-                // Reset the password in case it was changed, so the documented login always works
-                db.update(UserTable.TABLE_NAME, userValues,
-                        UserTable.COLUMN_ID + " = ?", new String[]{String.valueOf(userId)});
-            }
+            int userId = (int) db.insertOrThrow(UserTable.TABLE_NAME, null, userValues);
 
-            // Remove the demo user's old data so it can be replaced with fresh data
-            String[] userArgs = {String.valueOf(userId)};
-            db.delete(WeightTable.TABLE_NAME, WeightTable.COLUMN_USER_ID + " = ?", userArgs);
-            db.delete(CalorieTable.TABLE_NAME, CalorieTable.COLUMN_USER_ID + " = ?", userArgs);
-            db.delete(GoalTable.TABLE_NAME, GoalTable.COLUMN_USER_ID + " = ?", userArgs);
-            db.delete(NotificationTable.TABLE_NAME, NotificationTable.COLUMN_USER_ID + " = ?", userArgs);
-
-            // Insert the new weights and calories. Each INSERT is compiled once and reused with new
-            // values for every row, instead of SQLite parsing the same SQL thousands of times.
+            // Each INSERT is compiled once and reused for every row
             SQLiteStatement insertWeight = db.compileStatement(
                     "insert into " + WeightTable.TABLE_NAME + " (" + WeightTable.COLUMN_USER_ID + ", " +
                             WeightTable.COLUMN_DATE + ", " + WeightTable.COLUMN_WEIGHT + ") values (?, ?, ?)");
@@ -507,22 +561,11 @@ public class WeightDatabase extends SQLiteOpenHelper {
             }
             insertCalories.close();
 
-            // Goal weight
-            ContentValues goalValues = new ContentValues();
-            goalValues.put(GoalTable.COLUMN_USER_ID, userId);
-            goalValues.put(GoalTable.COLUMN_TARGET_WEIGHT, goalWeight);
-            db.insertOrThrow(GoalTable.TABLE_NAME, null, goalValues);
+            setGoalWeight(userId, goalWeight);
+            // SMS off, so logging in goes straight to the main menu instead of asking for permission
+            saveNotificationSettings(userId, false);
 
-            // Save SMS notifications as off, so logging in goes straight to the main menu
-            // instead of asking for SMS permission first
-            ContentValues notificationValues = new ContentValues();
-            notificationValues.put(NotificationTable.COLUMN_USER_ID, userId);
-            notificationValues.put(NotificationTable.COLUMN_ENABLED, 0);
-            db.insertOrThrow(NotificationTable.TABLE_NAME, null, notificationValues);
-
-            // Mark the transaction as successful; endTransaction() then saves everything at once.
-            // If an exception is thrown before this line, endTransaction() undoes all of the changes.
-            db.setTransactionSuccessful();
+            db.setTransactionSuccessful();   // without this, endTransaction() undoes everything
             return userId;
         } finally {
             db.endTransaction();

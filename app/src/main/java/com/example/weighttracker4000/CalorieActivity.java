@@ -1,6 +1,7 @@
 package com.example.weighttracker4000;
 
 import android.graphics.Color;
+import android.graphics.Typeface;
 import android.os.Bundle;
 import android.view.Gravity;
 import android.widget.Button;
@@ -14,14 +15,18 @@ import androidx.appcompat.app.AppCompatActivity;
 import java.time.LocalDate;
 import java.time.format.DateTimeFormatter;
 import java.util.ArrayList;
+import java.util.HashMap;
 import java.util.List;
 import java.util.Locale;
+import java.util.Map;
 
 public class CalorieActivity extends AppCompatActivity {
 
     // Dates in the weekly summary rows, e.g. "Nov 15 – Nov 21, 2026"
     private static final DateTimeFormatter WEEK_DATE_FORMAT = DateTimeFormatter.ofPattern("MMM d", Locale.US);
     private static final DateTimeFormatter WEEK_DATE_FORMAT_WITH_YEAR = DateTimeFormatter.ofPattern("MMM d, yyyy", Locale.US);
+    // Date in the daily total rows inside an open week, e.g. "Sun, Nov 22"
+    private static final DateTimeFormatter DAY_DATE_FORMAT = DateTimeFormatter.ofPattern("EEE, MMM d", Locale.US);
 
     private int userID;
     private WeightDatabase database;
@@ -36,6 +41,10 @@ public class CalorieActivity extends AppCompatActivity {
     // The calorie log's data, loaded by loadCalories() and drawn by showCalorieLog()
     private List<WeekGrouper.Week<CalorieEntry>> weeks = new ArrayList<>();
     private List<CalorieEntry> unreadableEntries = new ArrayList<>();
+
+    // Database totals (SUM / GROUP BY), keyed by the day or by the week's starting Sunday
+    private Map<LocalDate, CalorieTotal> dailyTotals = new HashMap<>();
+    private Map<LocalDate, CalorieTotal> weeklyTotals = new HashMap<>();
 
     // The one week whose entries are shown (identified by its starting Sunday), or null if all are closed
     private LocalDate expandedWeekStart;
@@ -128,6 +137,9 @@ public class CalorieActivity extends AppCompatActivity {
         // Entries with unreadable dates can't be placed in a week, but are kept so they can be fixed or deleted
         unreadableEntries = WeekGrouper.findUnreadableDates(records, CalorieEntry::getDate);
 
+        dailyTotals = mapByStartDate(database.getDailyCalorieTotals(userID));
+        weeklyTotals = mapByStartDate(database.getWeeklyCalorieTotals(userID));
+
         // The first time the log is shown, open the newest week
         if (expandedWeekStart == null && !weeks.isEmpty()) {
             expandedWeekStart = weeks.get(0).getWeekStart();
@@ -136,7 +148,16 @@ public class CalorieActivity extends AppCompatActivity {
         showCalorieLog();
     }
 
-    // Draw the calorie log: one summary row per week, plus the entry rows of the one open week.
+    // Map the totals by date so each row finds its total in O(1)
+    private static Map<LocalDate, CalorieTotal> mapByStartDate(List<CalorieTotal> totals) {
+        Map<LocalDate, CalorieTotal> map = new HashMap<>();
+        for (CalorieTotal total : totals) {
+            map.put(total.getStartDate(), total);
+        }
+        return map;
+    }
+
+    // Draw the calorie log: a summary row per week, and in the open week, each day's total and entries.
     // Opening or closing a week only redraws; it does not query the database again.
     private void showCalorieLog() {
         calorieGridContainer.removeAllViews();
@@ -146,7 +167,14 @@ public class CalorieActivity extends AppCompatActivity {
             calorieGridContainer.addView(createWeekHeader(week, expanded));
 
             if (expanded) {
+                // Entries are sorted newest first, so a new day starts wherever the date changes
+                String previousDate = null;
                 for (CalorieEntry entry : week.getEntries()) {
+                    if (!entry.getDate().equals(previousDate)) {
+                        calorieGridContainer.addView(createDayTotalRow(
+                                WeightTrendAnalyzer.parseDate(entry.getDate())));
+                        previousDate = entry.getDate();
+                    }
                     calorieGridContainer.addView(createEntryRow(entry));
                 }
             }
@@ -169,27 +197,14 @@ public class CalorieActivity extends AppCompatActivity {
     // Summary row for one week, e.g. "▼  Nov 15 – Nov 21, 2026" / "18 entries · 12,345 cal · Avg 2,057/day".
     // Tapping it opens that week (closing the one that was open) or closes it if it is already open.
     private TextView createWeekHeader(WeekGrouper.Week<CalorieEntry> week, boolean expanded) {
-        List<CalorieEntry> entries = week.getEntries();
-
-        // Total for the week, and the number of different days that have entries.
-        // Entries are sorted by date, so a new day starts wherever the date changes: one O(n) pass.
-        int totalCalories = 0;
-        int daysLogged = 0;
-        String previousDate = null;
-        for (CalorieEntry entry : entries) {
-            totalCalories += entry.getCalories();
-            if (!entry.getDate().equals(previousDate)) {
-                daysLogged++;
-                previousDate = entry.getDate();
-            }
-        }
+        CalorieTotal total = findTotal(weeklyTotals, week.getWeekStart());
 
         String text = String.format(Locale.US, "%s  %s – %s%n%d %s · %,d cal · Avg %,d/day",
                 expanded ? "▼" : "▶",
                 week.getWeekStart().format(WEEK_DATE_FORMAT),
                 week.getWeekEnd().format(WEEK_DATE_FORMAT_WITH_YEAR),
-                entries.size(), entries.size() == 1 ? "entry" : "entries",
-                totalCalories, Math.round((double) totalCalories / daysLogged));
+                total.getEntryCount(), total.getEntryCount() == 1 ? "entry" : "entries",
+                total.getTotalCalories(), total.getAveragePerDay());
 
         TextView header = createHeaderView(text, expanded);
         header.setOnClickListener(v -> {
@@ -197,6 +212,26 @@ public class CalorieActivity extends AppCompatActivity {
             showCalorieLog();
         });
         return header;
+    }
+
+    // Total row for one day in the open week, e.g. "Sun, Nov 22  ·  2,140 cal  (3 entries)"
+    private TextView createDayTotalRow(LocalDate day) {
+        CalorieTotal total = findTotal(dailyTotals, day);
+
+        TextView row = new TextView(this);
+        row.setText(String.format(Locale.US, "%s  ·  %,d cal  (%d %s)",
+                day.format(DAY_DATE_FORMAT), total.getTotalCalories(),
+                total.getEntryCount(), total.getEntryCount() == 1 ? "entry" : "entries"));
+        row.setTextSize(14);
+        row.setTypeface(null, Typeface.BOLD);
+        row.setPadding(24, 14, 24, 6);
+        return row;
+    }
+
+    // The total for a day or week, or zeros if the database skipped that date (e.g. an old 02/30 entry)
+    private static CalorieTotal findTotal(Map<LocalDate, CalorieTotal> totals, LocalDate startDate) {
+        CalorieTotal total = totals.get(startDate);
+        return total != null ? total : new CalorieTotal(startDate, 0, 0, 0);
     }
 
     // Styled heading row used for week summaries and the unreadable-dates section.
