@@ -41,6 +41,7 @@ functionality.
 ---
 
 ## Software Design and Engineering Enhancement 
+
 ### Brief description of the artifact.
 The artifact I am enhancing for this milestone is the WeightTracker 4000, which was my final project for CS360. It is a simple app where a user can create a profile, opt in for SMS notifications, set a goal weight, and track daily weights until they meet their goal in which the app will send a congratulatory text message once the goal is met.  My completed project was committed June 26, 2026. 
 
