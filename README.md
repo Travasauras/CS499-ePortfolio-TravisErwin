@@ -36,10 +36,14 @@ functionality.
 
 ## Code Review
 
-[![Weight Tracker 4000 Code Review](https://img.youtube.com/vi/yetjtcssz58/hqdefault.jpg)](https://www.youtube.com/watch?v=yetjtcssz58)
-
-Click the thumbnail above to watch my code review.
-
+<iframe
+  width="720"
+  height="405"
+  src="https://www.youtube.com/embed/yetjtcssz58"
+  title="Weight Tracker 4000 Code Review"
+  frameborder="0"
+  allowfullscreen>
+</iframe>
 ---
 
 ---
